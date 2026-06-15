@@ -1,0 +1,1934 @@
+<!DOCTYPE html>
+<!-- saved from url=(0012)about:srcdoc -->
+<html lang="en"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        // Capture host references before any artifact code runs: Window.parent
+        // is [Replaceable] (a top-level `var parent` in artifact code would
+        // replace the accessor with a data property), and a top-level
+        // `const crypto` would shadow the global — either would otherwise
+        // silently break the bridge for artifacts that worked before.
+        const realParent = window.parent;
+        const cryptoObj = window.crypto;
+        // crypto.randomUUID exists only in Secure Contexts; fall back to a
+        // unique non-crypto id elsewhere (http://LAN-IP dev flows) —
+        // uniqueness is what the bridge needs, unpredictability is
+        // defense-in-depth on top of the source guards.
+        const newRequestId =
+          cryptoObj && typeof cryptoObj.randomUUID === "function"
+            ? function () { return cryptoObj.randomUUID(); }
+            : function () { return Date.now() + "-" + Math.random(); };
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            realParent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            realParent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            realParent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        // Bridge request ids are crypto-random (not sequential) so they
+        // cannot be predicted by other frames in the tab.
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = newRequestId();
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Null-body statuses: Response(stream, {status: 204}) throws
+                // per the Fetch spec, which would escape this resolver and
+                // hang the artifact's await forever.
+                if (response.status === 204 || response.status === 205 || response.status === 304) {
+                  try {
+                    resolve(new Response(null, {
+                      status: response.status,
+                      statusText: response.statusText,
+                      headers: response.headers
+                    }));
+                  } catch (err) {
+                    // Invalid statusText/header bytes can throw here too.
+                    reject(new TypeError(
+                      'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                    ));
+                  }
+                  return;
+                }
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream. Response()
+                // requires status in [200, 599]; an opaque/no-cors fetch
+                // forwards status 0, which would throw here and escape the
+                // resolver, hanging the artifact's await. Surface it as a
+                // network-error-shaped rejection instead.
+                try {
+                  resolve(new Response(stream, {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers: response.headers
+                  }));
+                } catch (err) {
+                  streamControllers.delete(channelId);
+                  reject(new TypeError(
+                    'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                  ));
+                }
+              },
+              reject,
+              channelId
+            });
+            
+            realParent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          // Only the embedding parent may drive the bridge — sibling and
+          // nested frames can also postMessage into this window.
+          if (event.source !== realParent) return;
+          if (event.data.type === 'takeScreenshot') {
+            // Echo the request's nonce so the requester can correlate the
+            // reply to ITS request — a reply without the expected nonce
+            // (e.g. from a stale pre-remount artifact) is ignored upstream.
+            const screenshotNonce = event.data.nonce;
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures (htmlToImage undefined) and toPng errors
+            // so the parent always gets a response instead of hanging forever.
+            try {
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              realParent.postMessage({
+                type: 'screenshotData',
+                nonce: screenshotNonce,
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              realParent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            realParent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            realParent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          realParent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        // Capture host references before any artifact code runs: Window.parent
+        // is [Replaceable] (a top-level `var parent` in artifact code would
+        // replace the accessor with a data property), and a top-level
+        // `const crypto` would shadow the global — either would otherwise
+        // silently break the bridge for artifacts that worked before.
+        const realParent = window.parent;
+        const cryptoObj = window.crypto;
+        // crypto.randomUUID exists only in Secure Contexts; fall back to a
+        // unique non-crypto id elsewhere (http://LAN-IP dev flows) —
+        // uniqueness is what the bridge needs, unpredictability is
+        // defense-in-depth on top of the source guards.
+        const newRequestId =
+          cryptoObj && typeof cryptoObj.randomUUID === "function"
+            ? function () { return cryptoObj.randomUUID(); }
+            : function () { return Date.now() + "-" + Math.random(); };
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            realParent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            realParent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            realParent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        // Bridge request ids are crypto-random (not sequential) so they
+        // cannot be predicted by other frames in the tab.
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = newRequestId();
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Null-body statuses: Response(stream, {status: 204}) throws
+                // per the Fetch spec, which would escape this resolver and
+                // hang the artifact's await forever.
+                if (response.status === 204 || response.status === 205 || response.status === 304) {
+                  try {
+                    resolve(new Response(null, {
+                      status: response.status,
+                      statusText: response.statusText,
+                      headers: response.headers
+                    }));
+                  } catch (err) {
+                    // Invalid statusText/header bytes can throw here too.
+                    reject(new TypeError(
+                      'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                    ));
+                  }
+                  return;
+                }
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream. Response()
+                // requires status in [200, 599]; an opaque/no-cors fetch
+                // forwards status 0, which would throw here and escape the
+                // resolver, hanging the artifact's await. Surface it as a
+                // network-error-shaped rejection instead.
+                try {
+                  resolve(new Response(stream, {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers: response.headers
+                  }));
+                } catch (err) {
+                  streamControllers.delete(channelId);
+                  reject(new TypeError(
+                    'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                  ));
+                }
+              },
+              reject,
+              channelId
+            });
+            
+            realParent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          // Only the embedding parent may drive the bridge — sibling and
+          // nested frames can also postMessage into this window.
+          if (event.source !== realParent) return;
+          if (event.data.type === 'takeScreenshot') {
+            // Echo the request's nonce so the requester can correlate the
+            // reply to ITS request — a reply without the expected nonce
+            // (e.g. from a stale pre-remount artifact) is ignored upstream.
+            const screenshotNonce = event.data.nonce;
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures (htmlToImage undefined) and toPng errors
+            // so the parent always gets a response instead of hanging forever.
+            try {
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              realParent.postMessage({
+                type: 'screenshotData',
+                nonce: screenshotNonce,
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              realParent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            realParent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            realParent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          realParent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        // Capture host references before any artifact code runs: Window.parent
+        // is [Replaceable] (a top-level `var parent` in artifact code would
+        // replace the accessor with a data property), and a top-level
+        // `const crypto` would shadow the global — either would otherwise
+        // silently break the bridge for artifacts that worked before.
+        const realParent = window.parent;
+        const cryptoObj = window.crypto;
+        // crypto.randomUUID exists only in Secure Contexts; fall back to a
+        // unique non-crypto id elsewhere (http://LAN-IP dev flows) —
+        // uniqueness is what the bridge needs, unpredictability is
+        // defense-in-depth on top of the source guards.
+        const newRequestId =
+          cryptoObj && typeof cryptoObj.randomUUID === "function"
+            ? function () { return cryptoObj.randomUUID(); }
+            : function () { return Date.now() + "-" + Math.random(); };
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            realParent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            realParent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            realParent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        // Bridge request ids are crypto-random (not sequential) so they
+        // cannot be predicted by other frames in the tab.
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = newRequestId();
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Null-body statuses: Response(stream, {status: 204}) throws
+                // per the Fetch spec, which would escape this resolver and
+                // hang the artifact's await forever.
+                if (response.status === 204 || response.status === 205 || response.status === 304) {
+                  try {
+                    resolve(new Response(null, {
+                      status: response.status,
+                      statusText: response.statusText,
+                      headers: response.headers
+                    }));
+                  } catch (err) {
+                    // Invalid statusText/header bytes can throw here too.
+                    reject(new TypeError(
+                      'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                    ));
+                  }
+                  return;
+                }
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream. Response()
+                // requires status in [200, 599]; an opaque/no-cors fetch
+                // forwards status 0, which would throw here and escape the
+                // resolver, hanging the artifact's await. Surface it as a
+                // network-error-shaped rejection instead.
+                try {
+                  resolve(new Response(stream, {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers: response.headers
+                  }));
+                } catch (err) {
+                  streamControllers.delete(channelId);
+                  reject(new TypeError(
+                    'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                  ));
+                }
+              },
+              reject,
+              channelId
+            });
+            
+            realParent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          // Only the embedding parent may drive the bridge — sibling and
+          // nested frames can also postMessage into this window.
+          if (event.source !== realParent) return;
+          if (event.data.type === 'takeScreenshot') {
+            // Echo the request's nonce so the requester can correlate the
+            // reply to ITS request — a reply without the expected nonce
+            // (e.g. from a stale pre-remount artifact) is ignored upstream.
+            const screenshotNonce = event.data.nonce;
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures (htmlToImage undefined) and toPng errors
+            // so the parent always gets a response instead of hanging forever.
+            try {
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              realParent.postMessage({
+                type: 'screenshotData',
+                nonce: screenshotNonce,
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              realParent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            realParent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            realParent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          realParent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures (htmlToImage undefined) and toPng errors
+            // so the parent always gets a response instead of hanging forever.
+            try {
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              window.parent.postMessage({
+                type: 'screenshotData',
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+  
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WingMan</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f5f5f3; color: #1a1a1a; min-height: 100vh; padding: 24px; }
+    h1 { font-size: 20px; font-weight: 500; margin-bottom: 4px; }
+    .subtitle { font-size: 12px; color: #aaa; margin-bottom: 20px; }
+    .top-bar { background: #fff; border: 0.5px solid rgba(0,0,0,0.12); border-radius: 12px; padding: 20px 24px; margin-bottom: 16px; display: flex; align-items: center; flex-wrap: wrap; gap: 0; }
+    .top-stat { flex: 1; min-width: 120px; padding: 0 20px; border-right: 0.5px solid rgba(0,0,0,0.12); }
+    .top-stat:first-child { padding-left: 0; }
+    .top-stat:last-child { border-right: none; }
+    .top-label { font-size: 11px; color: #888; margin-bottom: 5px; }
+    .top-value { font-size: 21px; font-weight: 500; color: #1a1a1a; }
+    .top-value.teal { color: #0F6E56; }
+    .top-sub { font-size: 11px; color: #aaa; margin-top: 4px; }
+    .top-ctrl { flex: 1; min-width: 160px; padding: 0 20px; display: flex; flex-direction: column; gap: 6px; }
+    .top-ctrl label { font-size: 11px; color: #888; }
+    .ctrl-row { display: flex; align-items: center; gap: 8px; }
+    .ctrl-val { font-size: 13px; font-weight: 500; min-width: 32px; }
+    .card { background: #fff; border: 0.5px solid rgba(0,0,0,0.12); border-radius: 12px; padding: 16px 20px; margin-bottom: 16px; }
+    .section-label { font-size: 13px; color: #888; margin: 0 0 12px; }
+    .add-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; align-items: end; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 12px; color: #888; }
+    input[type=text], input[type=number], input[type=date], select { height: 36px; border: 0.5px solid rgba(0,0,0,0.2); border-radius: 8px; padding: 0 10px; font-size: 13px; background: #fff; color: #1a1a1a; outline: none; width: 100%; }
+    input:focus, select:focus { border-color: rgba(0,0,0,0.4); }
+    input[type=range] { accent-color: #1D9E75; cursor: pointer; }
+    .hint { font-size: 11px; color: #aaa; margin-top: 3px; }
+    .toggle-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #555; cursor: pointer; user-select: none; margin-top: 10px; }
+    .toggle-label input[type=checkbox] { accent-color: #1D9E75; width: 14px; height: 14px; cursor: pointer; }
+    .extra-fields { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+    .extra-fields .field { min-width: 120px; flex: 1; }
+    button.primary { height: 36px; padding: 0 16px; border: 0.5px solid rgba(0,0,0,0.2); border-radius: 8px; background: #fff; font-size: 13px; color: #1a1a1a; cursor: pointer; }
+    button.primary:hover { background: #f5f5f3; }
+    .badge { display: inline-block; font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: 6px; }
+    .badge-A { background: #E6F1FB; color: #0C447C; }
+    .badge-B { background: #EAF3DE; color: #27500A; }
+    .badge-C { background: #FAEEDA; color: #633806; }
+    .badge-D { background: #EEEDFE; color: #3C3489; }
+    .badge-E { background: #FCE7F3; color: #831843; }
+    .remove-btn { background: none; border: none; color: #bbb; cursor: pointer; font-size: 18px; padding: 0 4px; line-height: 1; }
+    .remove-btn:hover { color: #e24b4a; }
+    .edit-num { height: 28px; font-size: 12px; text-align: center; border: 0.5px solid rgba(0,0,0,0.2); border-radius: 6px; padding: 0 4px; width: 60px; }
+    .ct { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .ct th { text-align: left; font-weight: 500; font-size: 11px; color: #888; border-bottom: 0.5px solid rgba(0,0,0,0.1); padding: 6px 8px; white-space: nowrap; }
+    .ct td { padding: 8px; border-bottom: 0.5px solid rgba(0,0,0,0.07); color: #1a1a1a; vertical-align: middle; }
+    .ct tr:last-child td { border-bottom: none; }
+    .arrow { color: #aaa; font-size: 11px; margin: 0 2px; }
+    .empty-state { color: #aaa; font-size: 13px; text-align: center; padding: 24px; }
+    .chart-toggle { background: none; border: none; padding: 0; font-size: 13px; color: #185FA5; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+    .chart-panel { overflow: hidden; max-height: 0; transition: max-height 0.35s ease, opacity 0.3s ease; opacity: 0; }
+    .chart-panel.open { max-height: 360px; opacity: 1; }
+    .ft { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .ft th { font-weight: 500; font-size: 11px; color: #888; padding: 5px 8px; text-align: right; border-bottom: 0.5px solid rgba(0,0,0,0.1); white-space: nowrap; }
+    .ft th:first-child { text-align: left; }
+    .ft td { padding: 6px 8px; text-align: right; border-bottom: 0.5px solid rgba(0,0,0,0.07); color: #1a1a1a; }
+    .ft td:first-child { text-align: left; font-weight: 500; }
+    .ft tr.total-row td { font-weight: 500; background: #f9f9f7; }
+    .ft td.pending { color: #ddd; }
+    .ft td.trail-start { border-left: 2px solid #1D9E75; }
+    .ft td.rate-change { border-left: 2px solid #E9A23B; }
+    .err { font-size: 12px; color: #e24b4a; margin-top: 8px; display: none; }
+    .divider { height: 0.5px; background: rgba(0,0,0,0.08); margin: 12px 0; }
+    .sub-label { font-size: 11px; color: #aaa; font-weight: 400; }
+    .legend-row { display: flex; gap: 16px; font-size: 11px; color: #888; margin-bottom: 10px; flex-wrap: wrap; }
+    .legend-row span { display: flex; align-items: center; gap: 5px; }
+    .age-tag { font-size: 10px; background: #f0f0ee; color: #999; padding: 1px 6px; border-radius: 4px; margin-left: 4px; }
+    .pending-tag { font-size: 10px; background: #FEF3E2; color: #B45309; padding: 1px 6px; border-radius: 4px; margin-left: 4px; }
+  </style>
+</head>
+<body id="artifacts-component-root-html" data-new-gr-c-s-check-loaded="14.1297.0" data-gr-ext-installed="">
+
+<h1>WingMan</h1>
+<p class="subtitle">Forecasting from today — <span id="today-label">June 11, 2026</span></p>
+
+<div class="top-bar">
+  <div class="top-stat">
+    <div class="top-label">Total AUM</div>
+    <div class="top-value" id="tb-aum">—</div>
+  </div>
+  <div class="top-stat">
+    <div class="top-label">Current annual gross comp</div>
+    <div class="top-value" id="tb-gross">—</div>
+    <div class="top-sub" id="tb-pending-note"></div>
+  </div>
+  <div class="top-stat">
+    <div class="top-label" id="tb-net-label">Your net (90%)</div>
+    <div class="top-value teal" id="tb-net">—</div>
+    <div class="top-sub" id="tb-office-line">Office: —</div>
+  </div>
+  <div class="top-ctrl">
+    <label>Office split</label>
+    <div class="ctrl-row">
+      <input type="range" id="apw-slider" min="1" max="25" value="10" step="1" style="flex:1;">
+      <span class="ctrl-val" id="apw-val">10%</span>
+    </div>
+  </div>
+  <div class="top-ctrl">
+    <label>Global growth rate</label>
+    <div class="ctrl-row">
+      <input type="range" id="global-growth" min="1" max="15" value="6" step="1" style="flex:1;">
+      <span class="ctrl-val" id="growth-val">6%</span>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <p class="section-label">Add contract</p>
+  <div class="add-grid">
+    <div class="field">
+      <label>Client initials</label>
+      <input type="text" id="inp-initials" placeholder="JD" maxlength="4" style="text-transform:uppercase;">
+    </div>
+    <div class="field">
+      <label>Issue date</label>
+      <input type="date" id="inp-date">
+    </div>
+    <div class="field">
+      <label>Account value ($)</label>
+      <input type="number" id="inp-av" placeholder="250000" min="0">
+    </div>
+    <div class="field">
+      <label>Commission option</label>
+      <select id="inp-letter" onchange="toggleUpfront()">
+        <option value="A">Option A</option>
+        <option value="B">Option B</option>
+        <option value="C">Option C</option>
+        <option value="D">Option D</option>
+        <option value="E">Option E</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>Trail rate (%)</label>
+      <input type="number" id="inp-trail" placeholder="1.00" step="0.05">
+    </div>
+    <div class="field" id="upfront-field" style="display:none;">
+      <label>Upfront commission (%)</label>
+      <input type="number" id="inp-upfront" placeholder="6" min="1" max="10" step="1">
+      <span class="hint">Sets surrender period (e.g. 6% = 6 yrs)</span>
+    </div>
+    <div class="field">
+      <label>Growth rate</label>
+      <select id="inp-growth">
+        <option value="default">Use global rate</option>
+        <option value="4">4%</option>
+        <option value="5">5%</option>
+        <option value="6">6%</option>
+        <option value="7">7%</option>
+        <option value="8">8%</option>
+        <option value="10">10%</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="divider"></div>
+
+  <label class="toggle-label">
+    <input type="checkbox" id="inp-delay-on" onchange="toggleDelay()">
+    Trail has a delay — doesn't start immediately after issue
+  </label>
+  <div id="delay-fields" style="display:none;">
+    <div class="extra-fields">
+      <div class="field">
+        <label>Trail begins after how many years from issue?</label>
+        <input type="number" id="inp-delay-yr" placeholder="3" min="1" step="1">
+        <span class="hint">e.g. 3 = trail starts in contract year 4. WingMan uses the issue date to figure out where you are today.</span>
+      </div>
+    </div>
+  </div>
+
+  <label class="toggle-label" style="margin-top:8px;">
+    <input type="checkbox" id="inp-stepup-on" onchange="toggleStepUp()">
+    Trail rate changes after a certain contract year
+  </label>
+  <div id="stepup-fields" style="display:none;">
+    <div class="extra-fields">
+      <div class="field">
+        <label>New trail rate (%)</label>
+        <input type="number" id="inp-trail2" placeholder="1.50" step="0.05">
+      </div>
+      <div class="field">
+        <label>Rate changes after contract year</label>
+        <input type="number" id="inp-switchyr" placeholder="3" min="1" step="1">
+        <span class="hint">e.g. 3 = new rate starts in contract year 4</span>
+      </div>
+    </div>
+  </div>
+
+  <div style="margin-top:14px;">
+    <button class="primary" onclick="addContract()">+ Add contract</button>
+  </div>
+  <div class="err" id="err"></div>
+</div>
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+    <p class="section-label" style="margin:0;">Contracts <span id="ccount" class="sub-label"></span></p>
+  </div>
+  <div id="contracts-list"><p class="empty-state">No contracts yet — add one above.</p></div>
+</div>
+
+<div id="forecast-section" style="display:none;">
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <p class="section-label" style="margin:0;">7-year net revenue forecast from today</p>
+      <button class="chart-toggle" id="chart-btn" onclick="toggleChart()">▸ View chart</button>
+    </div>
+    <div class="legend-row">
+      <span><span style="display:inline-block;width:3px;height:10px;background:#1D9E75;margin-right:3px;"></span>Trail begins this year</span>
+      <span><span style="display:inline-block;width:3px;height:10px;background:#E9A23B;margin-right:3px;"></span>Rate changes this year</span>
+      <span style="color:#ddd;">— = trail not yet active</span>
+    </div>
+    <div class="chart-panel" id="chart-panel">
+      <div style="position:relative;width:100%;height:280px;padding-top:12px;">
+        <canvas id="barChart"></canvas>
+      </div>
+    </div>
+    <table class="ft">
+      <thead id="ft-head"></thead>
+      <tbody id="ft-body"></tbody>
+    </table>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
+<script>
+const TODAY = new Date();
+const CURRENT_YEAR = TODAY.getFullYear();
+document.getElementById('today-label').textContent = TODAY.toLocaleDateString('en-US', { year:'numeric', month:'long', day:'numeric' });
+
+let contracts = [], nextId = 1, barChart = null, chartOpen = false;
+try { const d = JSON.parse(localStorage.getItem('va_wingman') || '{}'); contracts = d.contracts || []; nextId = d.nextId || 1; } catch(e) {}
+
+function save() { localStorage.setItem('va_wingman', JSON.stringify({ contracts, nextId })); }
+
+document.getElementById('apw-slider').addEventListener('input', function() { document.getElementById('apw-val').textContent = this.value + '%'; renderForecast(); });
+document.getElementById('global-growth').addEventListener('input', function() { document.getElementById('growth-val').textContent = this.value + '%'; renderForecast(); });
+
+function toggleUpfront() {
+  const letter = document.getElementById('inp-letter').value;
+  document.getElementById('upfront-field').style.display = letter === 'A' ? 'block' : 'none';
+  if (letter !== 'A') document.getElementById('inp-upfront').value = '';
+}
+
+function getSurrenderYears(c) {
+  if (c.letter === 'A' && c.upfront === 6) return 6;
+  return 7;
+}
+
+function getSurrenderEndDate(c) {
+  if (!c.issueDate) return null;
+  const yrs = getSurrenderYears(c);
+  const issue = new Date(c.issueDate);
+  return new Date(issue.getFullYear() + yrs, issue.getMonth(), issue.getDate());
+}
+
+function isSurrenderActive(c) {
+  const end = getSurrenderEndDate(c);
+  if (!end) return false;
+  return TODAY < end;
+}
+
+function fmtSurrenderDate(c) {
+  const end = getSurrenderEndDate(c);
+  if (!end) return '—';
+  const yrs = getSurrenderYears(c);
+  const dateStr = (end.getMonth()+1) + '/' + end.getDate() + '/' + end.getFullYear();
+  const active = TODAY < end;
+  return { dateStr, yrs, active };
+}
+
+function toggleDelay() { document.getElementById('delay-fields').style.display = document.getElementById('inp-delay-on').checked ? 'block' : 'none'; }
+function toggleStepUp() { document.getElementById('stepup-fields').style.display = document.getElementById('inp-stepup-on').checked ? 'block' : 'none'; }
+function toggleChart() {
+  chartOpen = !chartOpen;
+  document.getElementById('chart-panel').classList.toggle('open', chartOpen);
+  document.getElementById('chart-btn').textContent = chartOpen ? '▾ Hide chart' : '▸ View chart';
+  if (chartOpen) renderChart();
+}
+
+function showErr(msg) {
+  const e = document.getElementById('err');
+  e.textContent = msg; e.style.display = 'block';
+  setTimeout(() => e.style.display = 'none', 3500);
+}
+
+// How many full years has this contract been alive as of today?
+function contractAgeYears(issueDate) {
+  if (!issueDate) return 0;
+  const issue = new Date(issueDate);
+  let years = TODAY.getFullYear() - issue.getFullYear();
+  const m = TODAY.getMonth() - issue.getMonth();
+  if (m < 0 || (m === 0 && TODAY.getDate() < issue.getDate())) years--;
+  return Math.max(0, years);
+}
+
+// For a given forecast offset (1=next year, 2=year after, etc.),
+// what contract year are we in? contractAge + offset
+function contractYearAtOffset(c, offset) {
+  return contractAgeYears(c.issueDate) + offset;
+}
+
+// Get trail rate for a given CONTRACT year (not forecast year).
+// Returns null if trail hasn't started yet.
+function getTrailForContractYear(c, contractYear) {
+  if (c.delayOn && c.delayYr && contractYear <= c.delayYr) return null;
+  if (c.stepupOn && c.switchYr && contractYear > c.switchYr) return c.trail2;
+  return c.trail;
+}
+
+function getGrowth(c) {
+  return c.growthOverride !== null ? c.growthOverride / 100 : parseFloat(document.getElementById('global-growth').value) / 100;
+}
+
+function fmt(n) { return '$' + Math.round(n).toLocaleString(); }
+function fmtDate(d) { if (!d) return '—'; const p = d.split('-'); return p[1] + '/' + p[2] + '/' + p[0]; }
+
+function addContract() {
+  const initials = document.getElementById('inp-initials').value.trim().toUpperCase();
+  const issueDate = document.getElementById('inp-date').value;
+  const av = parseFloat(document.getElementById('inp-av').value);
+  const letter = document.getElementById('inp-letter').value;
+  const upfront = letter === 'A' ? (parseInt(document.getElementById('inp-upfront').value) || null) : null;
+  const trail = parseFloat(document.getElementById('inp-trail').value);
+  const growthSel = document.getElementById('inp-growth').value;
+  const delayOn = document.getElementById('inp-delay-on').checked;
+  const delayYr = delayOn ? parseInt(document.getElementById('inp-delay-yr').value) : 0;
+  const stepupOn = document.getElementById('inp-stepup-on').checked;
+  const trail2 = stepupOn ? parseFloat(document.getElementById('inp-trail2').value) : null;
+  const switchYr = stepupOn ? parseInt(document.getElementById('inp-switchyr').value) : null;
+
+  if (!initials) return showErr('Enter client initials.');
+  if (!av || av <= 0) return showErr('Enter a valid account value.');
+  if (isNaN(trail) || trail < 0) return showErr('Enter a valid trail rate.');
+  if (delayOn && (isNaN(delayYr) || delayYr < 1)) return showErr('Enter a valid delay period.');
+  if (stepupOn) {
+    if (isNaN(trail2) || trail2 <= 0) return showErr('Enter a valid second trail rate.');
+    if (isNaN(switchYr) || switchYr < 1) return showErr('Enter a valid switch year.');
+  }
+
+  contracts.push({ id: nextId++, initials, issueDate, av, letter, upfront, trail, growthOverride: growthSel === 'default' ? null : parseFloat(growthSel), delayOn, delayYr: delayOn ? delayYr : 0, stepupOn, trail2, switchYr });
+  ['inp-initials','inp-date','inp-av','inp-trail','inp-trail2','inp-switchyr','inp-delay-yr','inp-upfront'].forEach(id => document.getElementById(id).value = '');
+  document.getElementById('inp-delay-on').checked = false;
+  document.getElementById('inp-stepup-on').checked = false;
+  document.getElementById('delay-fields').style.display = 'none';
+  document.getElementById('stepup-fields').style.display = 'none';
+  document.getElementById('upfront-field').style.display = 'none';
+  document.getElementById('inp-letter').value = 'A';
+  save(); renderAll();
+}
+
+function removeContract(id) { contracts = contracts.filter(c => c.id !== id); save(); renderAll(); }
+
+function updateField(id, field, val) {
+  const c = contracts.find(c => c.id === id);
+  if (!c) return;
+  const v = (field === 'switchYr' || field === 'delayYr') ? parseInt(val) : parseFloat(val);
+  if (isNaN(v) || v < 0) return;
+  c[field] = v;
+  save(); renderForecast();
+}
+
+function calcForecasts() {
+  const officePct = parseFloat(document.getElementById('apw-slider').value) / 100;
+  const netPct = 1 - officePct;
+
+  return contracts.map(c => {
+    const g = getGrowth(c);
+    const age = contractAgeYears(c.issueDate);
+    // The AV you entered is the current AV today — grow it forward from here
+    const currentAV = c.av;
+
+    // Forecast years 1-7 from TODAY
+    // Year 1 = AV * (1+g)^1 * trail, Year 2 = AV * (1+g)^2 * trail, etc.
+    const gross = [0,1,2,3,4,5,6,7].map(offset => {
+      const contractYear = age + offset;
+      const trail = getTrailForContractYear(c, contractYear);
+      if (trail === null) return 0;
+      const projectedAV = currentAV * Math.pow(1 + g, offset);
+      return projectedAV * (trail / 100);
+    });
+
+    return { ...c, gross, net: gross.map(v => v * netPct), office: gross.map(v => v * officePct), age, currentAV };
+  });
+}
+
+function renderAll() { renderContracts(); renderForecast(); }
+
+function renderTopBar(cfs) {
+  const officePct = parseFloat(document.getElementById('apw-slider').value);
+  const netPct = 100 - officePct;
+  const empty = !contracts.length;
+  const totalAUM = contracts.reduce((s,c) => s + c.av, 0);
+  const curGross = cfs.reduce((s,c) => s + c.gross[0], 0);
+  const curNet = cfs.reduce((s,c) => s + c.net[0], 0);
+  const curOffice = cfs.reduce((s,c) => s + c.office[0], 0);
+  const pendingCount = cfs.filter(c => { const t = getTrailForContractYear(c, c.age + 1); return t === null; }).length;
+  document.getElementById('tb-aum').textContent = empty ? '—' : fmt(totalAUM);
+  document.getElementById('tb-gross').textContent = empty ? '—' : fmt(curGross);
+  document.getElementById('tb-pending-note').textContent = pendingCount > 0 ? pendingCount + ' contract' + (pendingCount > 1 ? 's' : '') + ' pending trail' : '';
+  document.getElementById('tb-net').textContent = empty ? '—' : fmt(curNet);
+  document.getElementById('tb-office-line').textContent = empty ? 'Office: —' : 'Office: ' + fmt(curOffice);
+  document.getElementById('tb-net-label').textContent = 'Your net (' + netPct + '%)';
+}
+
+function renderContracts() {
+  const el = document.getElementById('contracts-list');
+  document.getElementById('ccount').textContent = contracts.length ? '(' + contracts.length + ')' : '';
+  if (!contracts.length) { el.innerHTML = '<p class="empty-state">No contracts yet — add one above.</p>'; return; }
+  const officePct = parseFloat(document.getElementById('apw-slider').value) / 100;
+  const netPct = 1 - officePct;
+  let h = `<table class="ct"><thead><tr>
+    <th>Client</th><th>Issue date</th><th>Contract age</th><th>Account value</th><th>Option</th>
+    <th>Trail rate</th><th>Surrender ends</th><th>Current yr gross</th><th>Current yr net</th><th>Growth</th><th></th>
+  </tr></thead><tbody>`;
+  for (const c of contracts) {
+    const age = contractAgeYears(c.issueDate);
+    const g = getGrowth(c);
+    const currentAV = c.av;
+    const contractYrNow = age + 1;
+    const trailNow = getTrailForContractYear(c, contractYrNow);
+    const curGross = trailNow !== null ? currentAV * (trailNow / 100) : 0;
+    const curNet = curGross * netPct;
+    const gl = c.growthOverride !== null ? c.growthOverride + '%' : 'Global';
+    const ageLabel = c.issueDate ? (age === 0 ? 'New' : age + ' yr' + (age !== 1 ? 's' : '')) : '—';
+    const isPending = trailNow === null;
+    const pendingYrsLeft = isPending && c.delayOn ? (c.delayYr - age) : 0;
+    const statusTag = isPending
+      ? `<span class="pending-tag">trail in ~${pendingYrsLeft} yr${pendingYrsLeft !== 1 ? 's' : ''}</span>`
+      : '';
+    const trailDisplay = c.stepupOn && c.trail2 && c.switchYr
+      ? `<input class="edit-num" type="number" value="${c.trail.toFixed(2)}" step="0.05" oninput="updateField(${c.id},'trail',this.value)" onchange="updateField(${c.id},'trail',this.value)">%
+         <span class="arrow">→ after yr</span>
+         <input class="edit-num" type="number" value="${c.switchYr}" min="1" step="1" style="width:40px;" oninput="updateField(${c.id},'switchYr',this.value)" onchange="updateField(${c.id},'switchYr',this.value)">
+         <span class="arrow">→</span>
+         <input class="edit-num" type="number" value="${c.trail2.toFixed(2)}" step="0.05" oninput="updateField(${c.id},'trail2',this.value)" onchange="updateField(${c.id},'trail2',this.value)">%`
+      : `<input class="edit-num" type="number" value="${c.trail.toFixed(2)}" step="0.05" oninput="updateField(${c.id},'trail',this.value)" onchange="updateField(${c.id},'trail',this.value)">%`;
+    const surr = fmtSurrenderDate(c);
+    const surrenderCell = surr === '—' ? '<td style="color:#aaa;font-size:12px;">—</td>' :
+      `<td style="font-size:12px;">
+        <span style="color:${surr.active ? '#B45309' : '#aaa'}; font-weight:${surr.active ? '500' : '400'}">
+          ${surr.dateStr}
+        </span>
+        <span style="display:block;font-size:10px;color:#aaa;">${surr.yrs}-yr ${surr.active ? '⚠ active' : '✓ expired'}</span>
+      </td>`;
+    h += `<tr>
+      <td style="font-weight:500">${c.initials}</td>
+      <td style="color:#888;font-size:12px;">${fmtDate(c.issueDate)}</td>
+      <td><span class="age-tag">${ageLabel}</span>${statusTag}</td>
+      <td>${fmt(currentAV)}</td>
+      <td><span class="badge badge-${c.letter}">Option ${c.letter}</span>${c.letter === 'A' && c.upfront ? `<span style="font-size:10px;color:#888;display:block;">${c.upfront}% upfront</span>` : ''}</td>
+      <td><div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">${trailDisplay}</div></td>
+      ${surrenderCell}
+      <td style="color:${isPending ? '#ddd' : '#888'}">${isPending ? 'pending' : fmt(curGross)}</td>
+      <td style="font-weight:500;color:${isPending ? '#ddd' : '#0F6E56'}">${isPending ? 'pending' : fmt(curNet)}</td>
+      <td style="font-size:12px;color:#aaa">${gl}</td>
+      <td><button class="remove-btn" onclick="removeContract(${c.id})">×</button></td>
+    </tr>`;
+  }
+  h += '</tbody></table>';
+  el.innerHTML = h;
+}
+
+function renderChart() {
+  const cfs = calcForecasts();
+  const thisYear = CURRENT_YEAR;
+  const labels = [0,1,2,3,4,5,6,7].map(i => String(thisYear + i));
+  const netByYear = [0,1,2,3,4,5,6,7].map((_,i) => Math.round(cfs.reduce((s,c)=>s+c.net[i],0)));
+  if (barChart) { barChart.destroy(); barChart = null; }
+  barChart = new Chart(document.getElementById('barChart'), {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: [{ label: 'Net revenue', data: netByYear, backgroundColor: ['#085041','#0F6E56','#1D9E75','#5DCAA5','#9FE1CB','#C8EFE2','#E1F5EE','#F0FAF6'], borderWidth: 0, borderRadius: 4 }]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: ctx => ' Net: $' + ctx.parsed.y.toLocaleString() } } },
+      scales: {
+        x: { ticks: { autoSkip: false }, grid: { display: false } },
+        y: { ticks: { callback: v => '$' + (v >= 1000 ? Math.round(v/1000) + 'k' : v) }, grid: { color: 'rgba(0,0,0,0.05)' } }
+      }
+    }
+  });
+}
+
+function renderForecast() {
+  const sec = document.getElementById('forecast-section');
+  const cfs = calcForecasts();
+  renderTopBar(cfs);
+  renderContracts();
+  if (!contracts.length) { sec.style.display = 'none'; return; }
+  sec.style.display = 'block';
+  if (chartOpen) renderChart();
+
+  const thisYear = CURRENT_YEAR;
+  const totalNet = cfs.reduce((s,c)=>s+c.net.reduce((a,b)=>a+b,0),0);
+
+  // Header: actual calendar years
+  let head = '<tr><th>Client</th>';
+  for (let i = 0; i <= 7; i++) head += `<th>${thisYear + i}</th>`;
+  head += '<th>7-yr total</th></tr>';
+  document.getElementById('ft-head').innerHTML = head;
+
+  let body = '';
+  for (const cf of cfs) {
+    const cfTotal = cf.net.reduce((a,b)=>a+b,0);
+    const trailNote = cf.stepupOn && cf.trail2 && cf.switchYr
+      ? `<span style="font-size:10px;color:#aaa;">${cf.trail.toFixed(2)}%→${cf.trail2.toFixed(2)}% @contract yr${cf.switchYr}</span>`
+      : `<span style="font-size:10px;color:#aaa;">${cf.trail.toFixed(2)}%</span>`;
+    body += `<tr><td>${cf.initials} ${trailNote}</td>`;
+    cf.net.forEach((n, i) => {
+      const offset = i;
+      const contractYear = cf.age + offset;
+      const trail = getTrailForContractYear(cf, contractYear);
+      const isPending = trail === null;
+      // Is this the year trail begins?
+      const prevTrail = getTrailForContractYear(cf, contractYear - 1);
+      const isTrailStart = !isPending && prevTrail === null;
+      // Is this the year rate changes?
+      const isRateChange = !isPending && cf.stepupOn && cf.switchYr && contractYear === cf.switchYr + 1;
+      let cls = isPending ? 'pending' : (isTrailStart ? 'trail-start' : (isRateChange ? 'rate-change' : ''));
+      body += `<td class="${cls}">${isPending ? '—' : fmt(n)}</td>`;
+    });
+    body += `<td style="font-weight:500;color:#0F6E56">${fmt(cfTotal)}</td></tr>`;
+  }
+
+  const netTotals = [0,1,2,3,4,5,6,7].map((_,i)=>cfs.reduce((s,c)=>s+c.net[i],0));
+  body += '<tr class="total-row"><td>Total</td>';
+  netTotals.forEach(t => body += `<td>${fmt(t)}</td>`);
+  body += `<td style="color:#0F6E56">${fmt(totalNet)}</td></tr>`;
+  document.getElementById('ft-body').innerHTML = body;
+}
+
+renderAll();
+</script>
+
+
+<grammarly-desktop-integration data-grammarly-shadow-root="true"><template shadowrootmode="open"><style>
+      div.grammarly-desktop-integration {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+        -moz-user-select: none;
+        -webkit-user-select: none;
+        -ms-user-select:none;
+        user-select:none;
+      }
+
+      div.grammarly-desktop-integration:before {
+        content: attr(data-content);
+      }
+    </style><div aria-label="grammarly-integration" role="group" class="grammarly-desktop-integration" data-content="{&quot;mode&quot;:&quot;full&quot;,&quot;isActive&quot;:true,&quot;isUserDisabled&quot;:false}"></div></template></grammarly-desktop-integration></body></html>
